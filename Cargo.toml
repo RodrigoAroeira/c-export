@@ -1,0 +1,17 @@
+[package]
+name = "c-export"
+version = "0.1.0"
+edition = "2024"
+description = "Attribute macro to generate C ABI wrappers from idiomatic Rust impl blocks"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/RodrigoAroeira/c-export"
+readme = "README.md"
+exclude = ["TODO"]
+
+[dependencies]
+proc-macro2 = "1.0.107"
+quote = "1.0.47"
+syn = { version = "3.0.10", features = ["full", "extra-traits"] }
+
+[lib]
+proc-macro = true

@@ -1,0 +1,2 @@
+TODO: Make this compatible with non-opaque structs
+TODO: Make only pub struct fields available and tuple structs opaque only or force some weird name for numbered fields
