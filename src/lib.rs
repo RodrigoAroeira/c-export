@@ -1,6 +1,7 @@
 use proc_macro::TokenStream;
+use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
-use syn::{FnArg, ImplItem, ItemImpl, PatType, ReturnType, Type, parse_macro_input};
+use syn::{FnArg, ImplItem, ImplItemFn, ItemImpl, PatType, ReturnType, Type, parse_macro_input};
 
 fn to_snake_case(s: &str) -> String {
     let mut out = String::new();
@@ -27,6 +28,183 @@ fn is_str_ref(ty: &Type) -> bool {
     matches!(ty, Type::Reference(r) if r.mutability.is_none() && is_type_ident(&r.elem, "str"))
 }
 
+fn extract_type_ident(self_ty: &Type) -> syn::Result<&syn::Ident> {
+    let Type::Path(type_path) = self_ty else {
+        return Err(syn::Error::new_spanned(
+            self_ty,
+            "c_export only supports named struct/enum impls",
+        ));
+    };
+    Ok(&type_path.path.segments.last().unwrap().ident)
+}
+
+struct MappedArg {
+    ffi_arg: TokenStream2,
+    call_arg: TokenStream2,
+    check: Option<TokenStream2>,
+}
+
+fn map_arg(arg: &FnArg, self_ty: &Type) -> syn::Result<MappedArg> {
+    match arg {
+        FnArg::Receiver(recv) => match &recv.kind {
+            syn::ReceiverKind::Reference(_, _, mutability) => {
+                let check = Some(quote! {
+                    assert!(!this.is_null(), "c_export: `this` pointer must not be null");
+                });
+                if mutability.is_some() {
+                    Ok(MappedArg {
+                        ffi_arg: quote! { this: *mut #self_ty },
+                        call_arg: quote! { unsafe { &mut *this } },
+                        check,
+                    })
+                } else {
+                    Ok(MappedArg {
+                        ffi_arg: quote! { this: *const #self_ty },
+                        call_arg: quote! { unsafe { &*this } },
+                        check,
+                    })
+                }
+            }
+            syn::ReceiverKind::Value => Ok(MappedArg {
+                ffi_arg: quote! { this: *mut #self_ty },
+                call_arg: quote! { unsafe { *Box::from_raw(this) } },
+                check: Some(quote! {
+                    assert!(!this.is_null(), "c_export: `this` pointer must not be null");
+                }),
+            }),
+            syn::ReceiverKind::Typed(_, ty) => Err(syn::Error::new_spanned(
+                ty,
+                "c_export does not support typed receivers like `self: Box<Self>` yet",
+            )),
+            _ => Err(syn::Error::new_spanned(
+                recv,
+                "c_export does not support this receiver kind yet",
+            )),
+        },
+        FnArg::Typed(PatType { pat, ty, .. }) => {
+            if is_type_ident(ty, "String") {
+                Ok(MappedArg {
+                    ffi_arg: quote! { #pat: *const ::core::ffi::c_char },
+                    call_arg: quote! {
+                        unsafe { ::std::ffi::CStr::from_ptr(#pat) }
+                            .to_str()
+                            .expect("invalid UTF-8")
+                            .to_owned()
+                    },
+                    check: Some(quote! {
+                        assert!(!#pat.is_null(), "c_export: string argument must not be null");
+                    }),
+                })
+            } else if is_str_ref(ty) {
+                Ok(MappedArg {
+                    ffi_arg: quote! { #pat: *const ::core::ffi::c_char },
+                    call_arg: quote! {
+                        unsafe { ::std::ffi::CStr::from_ptr(#pat) }
+                            .to_str()
+                            .expect("invalid UTF-8")
+                    },
+                    check: Some(quote! {
+                        assert!(!#pat.is_null(), "c_export: string argument must not be null");
+                    }),
+                })
+            } else if is_type_ident(ty, "char") {
+                Ok(MappedArg {
+                    ffi_arg: quote! { #pat: u32 },
+                    call_arg: quote! {
+                        ::core::char::from_u32(#pat).expect("invalid Unicode scalar value")
+                    },
+                    check: None,
+                })
+            } else {
+                Ok(MappedArg {
+                    ffi_arg: quote! { #pat: #ty },
+                    call_arg: quote! { #pat },
+                    check: None,
+                })
+            }
+        }
+    }
+}
+
+fn map_return(
+    output: &ReturnType,
+    call_expr: TokenStream2,
+    self_ty: &Type,
+    type_name: &str,
+    prefix: &str,
+) -> (TokenStream2, TokenStream2, TokenStream2) {
+    match output {
+        ReturnType::Default => (quote! {}, quote! {}, quote! { #call_expr; }),
+        ReturnType::Type(_, ty) if is_type_ident(ty, "Self") || is_type_ident(ty, type_name) => {
+            let doc =
+                format!("Caller owns the returned pointer and must free it with `{prefix}_free`.");
+            (
+                quote! { -> *mut #self_ty },
+                quote! { #[doc = #doc] },
+                quote! { Box::into_raw(Box::new(#call_expr)) },
+            )
+        }
+        ReturnType::Type(_, ty) if is_type_ident(ty, "String") => (
+            quote! { -> *mut ::core::ffi::c_char },
+            quote! {
+                /// Caller owns the returned string and must free it with `c_export_free_string`.
+            },
+            quote! {
+                ::std::ffi::CString::new(#call_expr)
+                    .expect("interior null byte")
+                    .into_raw()
+            },
+        ),
+        ReturnType::Type(_, ty) => (quote! { -> #ty }, quote! {}, call_expr),
+    }
+}
+
+fn build_method_wrapper(
+    method: &ImplItemFn,
+    self_ty: &Type,
+    type_ident: &syn::Ident,
+    prefix: &str,
+) -> syn::Result<TokenStream2> {
+    let fn_name = &method.sig.ident;
+    let ffi_name = format_ident!("{}_{}", prefix, fn_name);
+
+    let mut ffi_args = Vec::new();
+    let mut call_args = Vec::new();
+    let mut checks = Vec::new();
+
+    for arg in &method.sig.inputs {
+        let mapped = map_arg(arg, self_ty)?;
+        ffi_args.push(mapped.ffi_arg);
+        call_args.push(mapped.call_arg);
+        if let Some(check) = mapped.check {
+            checks.push(check);
+        }
+    }
+
+    let call_expr = quote! { #type_ident::#fn_name(#(#call_args),*) };
+    let (ffi_ret, doc_comment, body) = map_return(
+        &method.sig.output,
+        call_expr,
+        self_ty,
+        &type_ident.to_string(),
+        prefix,
+    );
+
+    Ok(quote! {
+        #doc_comment
+        #[unsafe(no_mangle)]
+        pub extern "C" fn #ffi_name(#(#ffi_args),*) #ffi_ret {
+            match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                #(#checks)*
+                #body
+            })) {
+                Ok(val) => val,
+                Err(_) => ::std::process::abort(),
+            }
+        }
+    })
+}
+
 #[proc_macro]
 pub fn export_helpers(_input: TokenStream) -> TokenStream {
     quote! {
@@ -47,12 +225,10 @@ pub fn c_export(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as ItemImpl);
 
     let self_ty = &input.self_ty;
-    let Type::Path(type_path) = self_ty.as_ref() else {
-        return syn::Error::new_spanned(self_ty, "c_export only supports named struct/enum impls")
-            .to_compile_error()
-            .into();
+    let type_ident = match extract_type_ident(self_ty) {
+        Ok(ident) => ident,
+        Err(err) => return err.to_compile_error().into(),
     };
-    let type_ident = &type_path.path.segments.last().unwrap().ident;
     let prefix = to_snake_case(&type_ident.to_string());
 
     let mut wrappers = Vec::new();
@@ -64,125 +240,10 @@ pub fn c_export(_attr: TokenStream, item: TokenStream) -> TokenStream {
         if !matches!(method.vis, syn::Visibility::Public(_)) {
             continue;
         }
-
-        let fn_name = &method.sig.ident;
-        let ffi_name = format_ident!("{}_{}", prefix, fn_name);
-
-        let mut ffi_args = Vec::new();
-        let mut call_args = Vec::new();
-        let mut checks = Vec::new();
-
-        for arg in &method.sig.inputs {
-            match arg {
-                FnArg::Receiver(recv) => match &recv.kind {
-                    syn::ReceiverKind::Reference(_, _, mutability) => {
-                        checks.push(quote! {
-                            assert!(!this.is_null(), "c_export: `this` pointer must not be null");
-                        });
-                        if mutability.is_some() {
-                            ffi_args.push(quote! { this: *mut #self_ty });
-                            call_args.push(quote! { unsafe { &mut *this } });
-                        } else {
-                            ffi_args.push(quote! { this: *const #self_ty });
-                            call_args.push(quote! { unsafe { &*this } });
-                        }
-                    }
-                    syn::ReceiverKind::Value => {
-                        checks.push(quote! {
-                            assert!(!this.is_null(), "c_export: `this` pointer must not be null");
-                        });
-                        ffi_args.push(quote! { this: *mut #self_ty });
-                        call_args.push(quote! { unsafe { *Box::from_raw(this) } });
-                    }
-                    syn::ReceiverKind::Typed(_, ty) => {
-                        return syn::Error::new_spanned(ty, "c_export does not support typed receivers like `self: Box<Self>` yet")
-                            .to_compile_error()
-                            .into();
-                    }
-                    _ => {
-                        return syn::Error::new_spanned(recv, "c_export does not support this receiver kind yet")
-                            .to_compile_error()
-                            .into();
-                    }
-                }
-                FnArg::Typed(PatType { pat, ty, .. }) => {
-                    if is_type_ident(ty, "String") {
-                        ffi_args.push(quote! { #pat: *const ::core::ffi::c_char });
-                        checks.push(quote! {
-                            assert!(!#pat.is_null(), "c_export: string argument must not be null");
-                        });
-                        call_args.push(quote! {
-                            unsafe { ::std::ffi::CStr::from_ptr(#pat) }
-                                .to_str()
-                                .expect("invalid UTF-8")
-                                .to_owned()
-                        });
-                    } else if is_str_ref(ty) {
-                        ffi_args.push(quote! { #pat: *const ::core::ffi::c_char });
-                        checks.push(quote! {
-                            assert!(!#pat.is_null(), "c_export: string argument must not be null");
-                        });
-                        call_args.push(quote! {
-                            unsafe { ::std::ffi::CStr::from_ptr(#pat) }
-                                .to_str()
-                                .expect("invalid UTF-8")
-                        });
-                    } else if is_type_ident(ty, "char") {
-                        ffi_args.push(quote! { #pat: u32 });
-                        call_args.push(quote! {
-                            ::core::char::from_u32(#pat).expect("invalid Unicode scalar value")
-                        });
-                    } else {
-                        ffi_args.push(quote! { #pat: #ty });
-                        call_args.push(quote! { #pat });
-                    }
-                }
-            }
+        match build_method_wrapper(method, self_ty, type_ident, &prefix) {
+            Ok(wrapper) => wrappers.push(wrapper),
+            Err(err) => return err.to_compile_error().into(),
         }
-
-        let call_expr = quote! { #type_ident::#fn_name(#(#call_args),*) };
-
-        let (ffi_ret, doc_comment, body) = match &method.sig.output {
-            ReturnType::Default => (quote! {}, quote! {}, quote! { #call_expr; }),
-            ReturnType::Type(_, ty)
-                if is_type_ident(ty, "Self") || is_type_ident(ty, &type_ident.to_string()) =>
-            {
-                let doc = format!(
-                    "Caller owns the returned pointer and must free it with `{prefix}_free`."
-                );
-                (
-                    quote! { -> *mut #self_ty },
-                    quote! { #[doc = #doc] },
-                    quote! { Box::into_raw(Box::new(#call_expr)) },
-                )
-            }
-            ReturnType::Type(_, ty) if is_type_ident(ty, "String") => (
-                quote! { -> *mut ::core::ffi::c_char },
-                quote! {
-                    /// Caller owns the returned string and must free it with `c_export_free_string`.
-                },
-                quote! {
-                    ::std::ffi::CString::new(#call_expr)
-                        .expect("interior null byte")
-                        .into_raw()
-                },
-            ),
-            ReturnType::Type(_, ty) => (quote! { -> #ty }, quote! {}, call_expr),
-        };
-
-        wrappers.push(quote! {
-            #doc_comment
-            #[unsafe(no_mangle)]
-            pub extern "C" fn #ffi_name(#(#ffi_args),*) #ffi_ret {
-                match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
-                    #(#checks)*
-                    #body
-                })) {
-                    Ok(val) => val,
-                    Err(_) => ::std::process::abort(),
-                }
-            }
-        });
     }
 
     let free_fn_name = format_ident!("{}_free", prefix);
