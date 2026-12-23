@@ -1,6 +1,6 @@
 [package]
 name = "c-export"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Attribute macro to generate C ABI wrappers from idiomatic Rust impl blocks"
 license = "MIT OR Apache-2.0"

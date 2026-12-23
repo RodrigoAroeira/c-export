@@ -1,7 +1,10 @@
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
-use syn::{FnArg, ImplItem, ImplItemFn, ItemImpl, PatType, ReturnType, Type, parse_macro_input};
+use syn::{
+    Attribute, FnArg, ImplItem, ImplItemFn, Item, ItemImpl, ItemMod, PatType, ReturnType, Type,
+    parse_macro_input, parse_quote,
+};
 
 fn to_snake_case(s: &str) -> String {
     let mut out = String::new();
@@ -205,6 +208,32 @@ fn build_method_wrapper(
     })
 }
 
+fn is_c_export_attr(attr: &Attribute) -> bool {
+    attr.path()
+        .segments
+        .last()
+        .is_some_and(|s| s.ident == "c_export")
+}
+
+fn has_skip_attr(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !is_c_export_attr(attr) {
+            return false;
+        }
+        let syn::Meta::List(list) = &attr.meta else {
+            return false;
+        };
+        list.tokens.to_string().trim() == "skip"
+    })
+}
+
+fn has_c_export_attr(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        is_c_export_attr(attr)
+            && !matches!(&attr.meta, syn::Meta::List(list) if list.tokens.to_string().trim() == "skip")
+    })
+}
+
 #[proc_macro]
 pub fn export_helpers(_input: TokenStream) -> TokenStream {
     quote! {
@@ -266,4 +295,33 @@ pub fn c_export(_attr: TokenStream, item: TokenStream) -> TokenStream {
     };
 
     expanded.into()
+}
+
+#[proc_macro_attribute]
+pub fn bridge(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    let mut input = parse_macro_input!(item as ItemMod);
+
+    let Some((_, items)) = &mut input.content else {
+        return syn::Error::new_spanned(
+            &input,
+            "c_export::bridge only supports inline modules (`mod foo { ... }`)",
+        )
+        .to_compile_error()
+        .into();
+    };
+
+    for item in items.iter_mut() {
+        let Item::Impl(item_impl) = item else {
+            continue;
+        };
+        if has_skip_attr(&item_impl.attrs) {
+            item_impl.attrs.retain(|attr| !is_c_export_attr(attr));
+            continue;
+        }
+        if !has_c_export_attr(&item_impl.attrs) {
+            item_impl.attrs.push(parse_quote!(#[::c_export::c_export]));
+        }
+    }
+
+    quote!(#input).into()
 }
