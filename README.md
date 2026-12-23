@@ -44,3 +44,19 @@ impl TextDocument {
 - `-> Self` → `*mut T` (free with `<type_name>_free`)
 - `-> String` → `*mut c_char` (free with `c_export_free_string`)
 - Private methods inside `#[c_export]` `impl` blocks are ignored.
+
+## How it differs
+
+`c-export` is a thin, zero-boilerplate macro for exposing existing Rust types to C without redesigning your API:
+
+- **vs. hand-written `extern "C"`**: You keep your idiomatic `impl` block untouched and skip writing repetitive wrapper/destructor/null-check boilerplate. Generated symbols live inside `const _: () = { ... };`, so they never clutter your Rust namespace or rustdoc.
+- **vs. `cbindgen`**: `cbindgen` parses `extern "C"` functions you already wrote to emit `.h` files; `c-export` generates the `extern "C"` wrappers themselves. You can actually pair `cbindgen` with `c-export` today by enabling macro expansion (`parse.expand`) in `cbindgen.toml`. (Built-in header generation is planned here too.)
+- **vs. `safer-ffi`**: `safer-ffi` gives you compile-time ABI safety and header generation, at the cost of rewriting signatures around `ReprC` types and `#[ffi_export]`. Pick it when building an FFI-first library from scratch; pick `c-export` when you want to leave your Rust API alone.
+- **vs. `diplomat`**: `diplomat` targets multi-language bindings (C, C++, JS, Dart, etc.) through a dedicated `#[diplomat::bridge]` module, which forces its own wrapper types (e.g. string views and write buffers) into both the Rust bridge API and the generated C headers. `c-export` lets you keep standard Rust types (`String`, `&str`, `char`, primitives) on your existing `impl` block and emits plain C types (`const char *`, `char *`, `uint32_t`, etc.) in the ABI.
+
+## Planned features (TODO)
+
+- [ ] Support non-opaque (`#[repr(C)]`) structs passed by value
+- [ ] Expose only `pub` struct fields (keeping tuple structs opaque or requiring explicit names for `pub` numbered fields)
+- [ ] Automatic C header (`.h`) generation
+- [ ] Optional error-code / `Result` mapping instead of aborting on panic
