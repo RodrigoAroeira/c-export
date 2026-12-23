@@ -35,6 +35,50 @@ impl TextDocument {
 }
 ```
 
+## Module bridge (`#[c_export::bridge]`)
+
+Instead of placing `#[c_export]` on every `impl` block individually, annotate an inline module with `#[c_export::bridge]` to automatically export all `impl` blocks inside it:
+
+```rust
+use c_export::bridge;
+
+#[bridge]
+mod ffi {
+    pub struct Accumulator {
+        value: i32,
+    }
+
+    impl Accumulator {
+        pub fn new(initial: i32) -> Self {
+            Self { value: initial }
+        }
+
+        pub fn add(&mut self, delta: i32) {
+            self.value += delta;
+        }
+
+        pub fn get(&self) -> i32 {
+            self.value
+        }
+    }
+
+    pub struct InternalOnly {
+        pub x: i32,
+    }
+
+    #[c_export(skip)]
+    impl InternalOnly {
+        pub fn new(x: i32) -> Self {
+            Self { x }
+        }
+    }
+}
+```
+
+- **Inline modules only:** External declarations (`mod ffi;`) produce a compile error because proc-macros cannot inspect unloaded files.
+- **Opting out:** Mark any `impl` block with `#[c_export(skip)]` to keep it Rust-only.
+- **Explicit exports:** Items that already have `#[c_export]` are left untouched and won't be double-exported.
+
 ## Type mapping & ownership
 
 - `&self` / `&mut self` → `*const T` / `*mut T`
